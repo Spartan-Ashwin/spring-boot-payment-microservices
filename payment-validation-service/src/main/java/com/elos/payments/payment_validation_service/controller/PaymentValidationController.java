@@ -2,9 +2,8 @@ package com.elos.payments.payment_validation_service.controller;
 
 import com.elos.payments.payment_validation_service.config.CacheInitializer;
 import com.elos.payments.payment_validation_service.dto.PaymentRequestDTO;
-import com.elos.payments.payment_validation_service.entity.PaymentAttempt;
 import com.elos.payments.payment_validation_service.exception.ThresholdExceededException;
-import com.elos.payments.payment_validation_service.repository.PaymentAttemptRepository;
+import com.elos.payments.payment_validation_service.service.PaymentAttemptService;
 import com.elos.payments.payment_validation_service.service.ValidationManager;
 import com.elos.payments.payment_validation_service.util.RsaSignatureUtil;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,8 +15,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.transaction.annotation.Propagation;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
@@ -38,7 +35,7 @@ public class PaymentValidationController {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentValidationController.class);
 
-    private final PaymentAttemptRepository attemptRepository;
+    private final PaymentAttemptService attemptService;
     private final ValidationManager validationManager;
     private final CacheInitializer cacheInitializer;
     private final RsaSignatureUtil rsaUtil;
@@ -47,13 +44,13 @@ public class PaymentValidationController {
 
     @Autowired
     public PaymentValidationController(
-            PaymentAttemptRepository attemptRepository,
+            PaymentAttemptService attemptService,
             ValidationManager validationManager,
             CacheInitializer cacheInitializer,
             RsaSignatureUtil rsaUtil,
             ObjectMapper objectMapper,
             @Value("${payment.processing.url}") String processingServiceUrl) {
-        this.attemptRepository = attemptRepository;
+        this.attemptService = attemptService;
         this.validationManager = validationManager;
         this.cacheInitializer = cacheInitializer;
         this.rsaUtil = rsaUtil;
@@ -83,9 +80,9 @@ public class PaymentValidationController {
             validationManager.executeValidations(paymentRequest);
             log.info("Business validations passed for user: {}", paymentRequest.getUser().getEmail());
 
-            // 3. Record the Attempt SECOND, in its own short-lived transaction.
-            // This prevents holding a database lock during the long network call.
-            recordAttempt(paymentRequest);
+            // 3. Record the Attempt SECOND, in its own short-lived transaction via a separate Spring bean.
+            // This ensures @Transactional(REQUIRES_NEW) commits before the downstream network call.
+            attemptService.recordAttempt(paymentRequest);
 
             // 4. Securely Forward to Processing Service
             PrivateKey merchantPrivateKey = rsaUtil.loadPrivateKey("merchant_private_key.pem");
@@ -130,18 +127,5 @@ public class PaymentValidationController {
         log.info("Manual cache refresh triggered via API.");
         cacheInitializer.refreshCache();
         return ResponseEntity.ok("Validation rules cache has been refreshed successfully.");
-    }
-
-    /**
-     * A private helper method to save the payment attempt in its own, short-lived transaction.
-     * Propagation.REQUIRES_NEW ensures this runs in a new, independent transaction that commits immediately,
-     * releasing the database lock before we make the long network call.
-     */
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
-    private void recordAttempt(PaymentRequestDTO paymentRequest) {
-        PaymentAttempt attempt = new PaymentAttempt();
-        attempt.setEmail(paymentRequest.getUser().getEmail());
-        attemptRepository.save(attempt);
-        log.info("Successfully recorded payment attempt for user: {}", paymentRequest.getUser().getEmail());
     }
 }

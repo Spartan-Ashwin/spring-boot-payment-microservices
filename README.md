@@ -186,6 +186,14 @@ Ports used:
 
 ---
 
+## CI & Operational Tooling
+
+* **GitHub Actions CI:** [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) — matrix build across all four Maven services on JDK 21 plus Bash/Compose config validation.
+* **Health Check Script:** [`scripts/health-check.sh`](./scripts/health-check.sh) — checks TCP/HTTP reachability for all four services (`8081`–`8084`), MySQL, Redis, MongoDB, and ActiveMQ.
+* **Triage Runbook:** [`docs/runbooks/payment-pipeline-triage.md`](./docs/runbooks/payment-pipeline-triage.md) — symptom-based troubleshooting for auth failures, `429` throttling, stuck `PENDING` payments, MongoDB audit inspection, and ActiveMQ checks.
+
+---
+
 ## Author
 
 **Spartan-Ashwin** ([GitHub](https://github.com/Spartan-Ashwin))  

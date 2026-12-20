@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, sysde-ops ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build-services:
+    name: Build (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - payment-validation-service
+          - payment-processing-service
+          - trustly-provider-service
+          - mock-trustly-service
+
+    defaults:
+      run:
+        working-directory: ${{ matrix.service }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: ${{ matrix.service }}/pom.xml
+
+      - name: Compile and package (skipping tests requiring live DB/broker)
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -ntp clean package -DskipTests
+
+      - name: Upload JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.service }}-jar
+          path: ${{ matrix.service }}/target/*.jar
+          retention-days: 7
+
+  ops-config-validation:
+    name: Validate Ops Scripts & Compose Config
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Bash health check syntax
+        run: bash -n scripts/health-check.sh
+
+      - name: Validate Docker Compose config
+        run: docker compose config --quiet

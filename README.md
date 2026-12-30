@@ -53,11 +53,11 @@ flowchart LR
 
 ---
 
-## 4. Demo (GIF / Video)
+## 4. Demo (Video & Project Report)
 
-- **Recorded walkthrough:** `[ADD_DEMO_GIF_OR_VIDEO_URL_AFTER_RECORDING]`
-- **Interactive Security & Provider Lab:** Run via `F:\projects\demo-gateway` (`8090`) and `F:\projects\demo-console` (`5173`) so the browser never touches HMAC secrets.
-- **Recommended walkthrough:** Create a payment twice with the same `Idempotency-Key` (confirm replay vs `409` on altered amount), run all Security Lab attacks (`401`), switch mock provider to `TIMEOUT_AFTER_APPLY` and retry a refund (`executionCount=1`), inspect MongoDB logs with the same `traceId`, and trigger DLQ replay.
+- **End-to-end demo video (with live captions):** [Payment Microservices.mp4 (Google Drive)](https://drive.google.com/file/d/1CrQ_0AStxOh3qIw1rUqozpHL6SBrP9uP/view?usp=sharing)
+- **Downloadable technical report (PDF):** [`docs/Payment-Microservices-Project-Report.pdf`](./docs/Payment-Microservices-Project-Report.pdf)
+- **Interactive demo console (local):** Start the stack and open `http://localhost:5173/?mode=payment` (Dashboard, Security Lab, Provider & Messaging).
 
 ---
 

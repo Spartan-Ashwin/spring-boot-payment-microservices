@@ -2,16 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [ main, sysde-ops ]
+    branches: [ "**" ]
   pull_request:
-    branches: [ main ]
 
 permissions:
   contents: read
 
 jobs:
-  build-services:
-    name: Build (${{ matrix.service }})
+  verify-services:
+    name: Verify (${{ matrix.service }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -26,6 +25,18 @@ jobs:
       run:
         working-directory: ${{ matrix.service }}
 
+    env:
+      # Dummy test-only values. No real secrets live in this workflow.
+      SPRING_DATASOURCE_USERNAME: ci_dummy_user
+      SPRING_DATASOURCE_PASSWORD: ci_dummy_password
+      SPRING_ACTIVEMQ_USER: ci_dummy_mq_user
+      SPRING_ACTIVEMQ_PASSWORD: ci_dummy_mq_password
+      CLIENT_HMAC_SECRET: ci-dummy-hmac-secret-not-for-production
+      PAYMENT_PROCESSING_URL: http://localhost:8092
+      TRUSTLY_PROVIDER_URL: http://localhost:8093
+      MOCK_TRUSTLY_URL: http://localhost:8094
+      MONGODB_URI: mongodb://localhost:27017/ci_dummy_logs
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,21 +49,61 @@ jobs:
           cache: maven
           cache-dependency-path: ${{ matrix.service }}/pom.xml
 
-      - name: Compile and package (skipping tests requiring live DB/broker)
+      - name: Verify service (unit + Testcontainers integration tests)
         run: |
           chmod +x mvnw
-          ./mvnw -B -ntp clean package -DskipTests
+          ./mvnw -B -ntp verify
 
-      - name: Upload JAR artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.service }}-jar
-          path: ${{ matrix.service }}/target/*.jar
-          retention-days: 7
+      - name: Publish test summary (including skipped tests)
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+
+          service = "${{ matrix.service }}"
+          reports = sorted(
+              glob.glob("target/surefire-reports/TEST-*.xml")
+              + glob.glob("target/failsafe-reports/TEST-*.xml")
+          )
+          total = failures = errors = skipped = 0
+          skipped_cases = []
+
+          for path in reports:
+              root = ET.parse(path).getroot()
+              total += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+              for case in root.findall("testcase"):
+                  if case.find("skipped") is not None:
+                      skipped_cases.append(f"{case.attrib.get('classname')}.{case.attrib.get('name')}")
+
+          passed = total - failures - errors - skipped
+          summary_path = os.environ["GITHUB_STEP_SUMMARY"]
+          with open(summary_path, "a", encoding="utf-8") as out:
+              out.write(f"### `{service}` Test Summary\n\n")
+              out.write("| Total | Passed | Failed | Errors | Skipped |\n")
+              out.write("|---:|---:|---:|---:|---:|\n")
+              out.write(f"| {total} | {passed} | {failures} | {errors} | {skipped} |\n\n")
+              if skipped_cases:
+                  out.write("Skipped tests:\n")
+                  for name in skipped_cases:
+                      out.write(f"- `{name}`\n")
+                  out.write("\n")
+              if not reports:
+                  out.write("_No test XML reports found._\n\n")
+          EOF
 
   ops-config-validation:
     name: Validate Ops Scripts & Compose Config
     runs-on: ubuntu-latest
+
+    env:
+      MYSQL_ROOT_PASSWORD: ci_dummy_root_password
+      MYSQL_DATABASE: payment_processing_db
+      MYSQL_USER: ci_dummy_user
+      MYSQL_PASSWORD: ci_dummy_password
 
     steps:
       - name: Checkout repository

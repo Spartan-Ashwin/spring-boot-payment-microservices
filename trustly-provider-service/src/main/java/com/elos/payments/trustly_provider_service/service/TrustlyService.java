@@ -8,14 +8,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 
-/**
- * This service acts as an adapter for the external Trustly API.
- * Its only job is to communicate with Trustly, logging every request and response for auditing.
- */
+import java.util.List;
+
 @Service
 public class TrustlyService {
 
@@ -25,64 +24,88 @@ public class TrustlyService {
     private final ObjectMapper objectMapper;
     private final WebClient webClient;
 
-    // Using constructor injection for our dependencies.
     @Autowired
-    public TrustlyService(TrustlyApiLogRepository logRepository,
-                          ObjectMapper objectMapper,
-                          @Value("${mock.trustly.url}") String mockTrustlyUrl) {
+    public TrustlyService(
+            TrustlyApiLogRepository logRepository,
+            ObjectMapper objectMapper,
+            @Value("${mock.trustly.url}") String mockTrustlyUrl) {
         this.logRepository = logRepository;
         this.objectMapper = objectMapper;
-
-        // The URL for the mock Trustly API is now loaded from config file.
-        logger.info("Configuring WebClient to connect to Mock Trustly service at: {}", mockTrustlyUrl);
         this.webClient = WebClient.create(mockTrustlyUrl);
     }
 
-    /**
-     * Processes a payment request by forwarding it to the (mock) Trustly API.
-     * Every request and its corresponding response are logged to MongoDB.
-     * @param request The payment details from the processing service.
-     * @return The raw response body from the Trustly API.
-     * @throws Exception Allows exceptions (especially WebClientResponseException) to propagate up.
-     */
-    public String processTrustlyPayment(ProviderRequestDTO request) throws Exception {
+    public String processTrustlyPayment(ProviderRequestDTO request, String traceId) throws Exception {
+        String requestPayload = objectMapper.writeValueAsString(request);
+        long start = System.currentTimeMillis();
         TrustlyApiLog logEntry = new TrustlyApiLog();
         logEntry.setTransactionReferenceId(request.getTransactionReferenceId());
-
-        String requestPayload = objectMapper.writeValueAsString(request);
+        logEntry.setOperation("DEPOSIT");
+        logEntry.setTraceId(traceId);
         logEntry.setRequestPayload(requestPayload);
-        logger.info("Sending payment initiation request to mock Trustly for transaction ID: {}", request.getTransactionReferenceId());
 
         try {
-            // Make the actual call to the mock service's /deposit endpoint.
             String responsePayload = webClient.post()
                     .uri("/deposit")
-                    .bodyValue(request)
+                    .header("X-Trace-Id", traceId == null ? "" : traceId)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(requestPayload)
                     .retrieve()
                     .bodyToMono(String.class)
                     .block();
 
-            // If the call succeeds, log the response and save the complete record.
-            logger.info("Received successful response from mock Trustly for transaction ID: {}", request.getTransactionReferenceId());
+            logEntry.setLatencyMs(System.currentTimeMillis() - start);
             logEntry.setResponsePayload(responsePayload);
             logRepository.save(logEntry);
-            logger.info("Saved successful API log to MongoDB with ID: {}", logEntry.getId());
-
             return responsePayload;
-
         } catch (WebClientResponseException ex) {
-            // This block runs if the mock service returns an error (e.g., 4xx, 5xx).
-            logger.error("Call to mock Trustly service failed. Status: {}, Body: {}",
-                    ex.getStatusCode(), ex.getResponseBodyAsString(), ex);
-
-            // Even on failure, we log the error response for auditing.
-            logEntry.setResponsePayload("ERROR: " + ex.getResponseBodyAsString());
+            logEntry.setLatencyMs(System.currentTimeMillis() - start);
+            logEntry.setResponsePayload("ERROR " + ex.getStatusCode().value() + ": " + ex.getResponseBodyAsString());
             logRepository.save(logEntry);
-            logger.info("Saved FAILED API log to MongoDB with ID: {}", logEntry.getId());
-
-            // It's important to re-throw the exception so the calling service (payment-processing)
-            // knows that the call failed and can act accordingly (e.g., mark transaction as FAILED).
             throw ex;
         }
+    }
+
+    public String processRefund(String idempotencyKey, String rawPayload, String txRef, String traceId) {
+        long start = System.currentTimeMillis();
+        TrustlyApiLog logEntry = new TrustlyApiLog();
+        logEntry.setTransactionReferenceId(txRef);
+        logEntry.setOperation("REFUND");
+        logEntry.setTraceId(traceId);
+        logEntry.setRequestPayload(rawPayload);
+
+        try {
+            String responsePayload = webClient.post()
+                    .uri("/refund")
+                    .header("Idempotency-Key", idempotencyKey)
+                    .header("X-Trace-Id", traceId == null ? "" : traceId)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .bodyValue(rawPayload)
+                    .retrieve()
+                    .bodyToMono(String.class)
+                    .block();
+
+            logEntry.setLatencyMs(System.currentTimeMillis() - start);
+            logEntry.setResponsePayload(responsePayload);
+            logRepository.save(logEntry);
+            return responsePayload;
+        } catch (Exception ex) {
+            logEntry.setLatencyMs(System.currentTimeMillis() - start);
+            logEntry.setResponsePayload("ERROR: " + ex.getMessage());
+            logRepository.save(logEntry);
+            logger.warn("Refund forwarding failed for txRef={} key={}: {}", txRef, idempotencyKey, ex.getMessage());
+            throw ex;
+        }
+    }
+
+    public String fetchProviderStatus(String providerRef) {
+        return webClient.get()
+                .uri("/status/{ref}", providerRef)
+                .retrieve()
+                .bodyToMono(String.class)
+                .block();
+    }
+
+    public List<TrustlyApiLog> getLogs(String transactionReferenceId) {
+        return logRepository.findByTransactionReferenceIdOrderByTimestampAsc(transactionReferenceId);
     }
 }

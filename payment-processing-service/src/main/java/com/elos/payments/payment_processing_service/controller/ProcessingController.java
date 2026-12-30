@@ -1,14 +1,21 @@
 package com.elos.payments.payment_processing_service.controller;
 
 import com.elos.payments.payment_processing_service.dto.PaymentRequestDTO;
+import com.elos.payments.payment_processing_service.dto.ProcessingResponseDTO;
 import com.elos.payments.payment_processing_service.dto.ProviderRequestDTO;
-import com.elos.payments.payment_processing_service.dto.ProcessingResponseDTO; // Import the response DTO
+import com.elos.payments.payment_processing_service.entity.PaymentStatus;
 import com.elos.payments.payment_processing_service.entity.Transaction;
-import com.elos.payments.payment_processing_service.repository.TransactionRepository;
+import com.elos.payments.payment_processing_service.exception.IdempotencyConflictException;
+import com.elos.payments.payment_processing_service.filter.TraceIdFilter;
+import com.elos.payments.payment_processing_service.service.PaymentOutboxPublisher;
+import com.elos.payments.payment_processing_service.service.PaymentProcessingService;
+import com.elos.payments.payment_processing_service.service.ProviderCircuitBreaker;
 import com.elos.payments.payment_processing_service.util.RsaSignatureUtil;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -18,127 +25,201 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
-import java.security.PublicKey;
-import java.util.UUID;
 
-/**
- * Core controller for the Payment Processing Service. This acts as the second security gate,
- * verifying RSA signatures and managing the state of each transaction in the database.
- */
+import java.nio.charset.StandardCharsets;
+import java.security.PublicKey;
+import java.util.Map;
+
 @RestController
 @RequestMapping("/api/process")
 public class ProcessingController {
 
     private static final Logger logger = LoggerFactory.getLogger(ProcessingController.class);
+    private static final String IDEMPOTENCY_HEADER = "Idempotency-Key";
 
     private final RsaSignatureUtil rsaUtil;
     private final ObjectMapper objectMapper;
-    private final TransactionRepository transactionRepository;
+    private final PaymentProcessingService processingService;
+    private final ProviderCircuitBreaker circuitBreaker;
+    private final PaymentOutboxPublisher outboxPublisher;
     private final WebClient providerWebClient;
 
     @Autowired
-    public ProcessingController(RsaSignatureUtil rsaUtil,
-                                ObjectMapper objectMapper,
-                                TransactionRepository transactionRepository,
-                                @Value("${trustly.provider.url}") String providerServiceUrl) {
+    public ProcessingController(
+            RsaSignatureUtil rsaUtil,
+            ObjectMapper objectMapper,
+            PaymentProcessingService processingService,
+            ProviderCircuitBreaker circuitBreaker,
+            PaymentOutboxPublisher outboxPublisher,
+            @Value("${trustly.provider.url}") String providerServiceUrl) {
         this.rsaUtil = rsaUtil;
         this.objectMapper = objectMapper;
-        this.transactionRepository = transactionRepository;
+        this.processingService = processingService;
+        this.circuitBreaker = circuitBreaker;
+        this.outboxPublisher = outboxPublisher;
         this.providerWebClient = WebClient.create(providerServiceUrl);
         logger.info("Configured WebClient for Trustly Provider at: {}", providerServiceUrl);
     }
 
-    /**
-     * Processes a payment request after it has passed initial validation.
-     * Flow:
-     * 1. Verify the RSA signature against the raw request body (fail-fast security).
-     * 2. If valid, create the official transaction record with 'CREATED' status.
-     * 3. Forward the request to the specialized provider service.
-     * 4. On success, update the transaction status to 'PENDING'.
-     * 5. On failure, update the transaction status to 'FAILED' and propagate the error.
-     */
     @PostMapping(value = "/payment", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<ProcessingResponseDTO> processPayment(
             @RequestHeader("X-Signature") String signature,
-            @RequestBody String payloadAsString) { // Receive the body as a raw String for verification.
+            @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String idempotencyKey,
+            @RequestBody String payloadAsString) {
 
         Transaction tx = null;
+        String traceId = MDC.get(TraceIdFilter.MDC_TRACE_ID_KEY);
 
         try {
-            // 1. Verify signature against the exact payload string received over the wire.
             PublicKey merchantPublicKey = rsaUtil.loadPublicKey("merchant_public_key.pem");
             if (!rsaUtil.verifySignature(payloadAsString, signature, merchantPublicKey)) {
                 logger.error("Request REJECTED: Invalid RSA signature from upstream service.");
-                ProcessingResponseDTO errorResponse = new ProcessingResponseDTO(null, null, "Invalid RSA signature", null);
-                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(errorResponse);
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                        .body(new ProcessingResponseDTO(null, null, "Invalid RSA signature", null));
             }
 
-            // 2. Only after security checks pass do we deserialize the payload.
             PaymentRequestDTO paymentRequest = objectMapper.readValue(payloadAsString, PaymentRequestDTO.class);
-            logger.info("RSA Signature validated for payment from user: {}", paymentRequest.getUser().getEmail());
 
-            // 3. Create the transaction record in the database.
-            tx = new Transaction();
-            tx.setMerchantTransactionId(paymentRequest.getMerchantTransactionId());
-            tx.setTransactionReferenceId(UUID.randomUUID().toString());
-            tx.setStatus("CREATED");
-            transactionRepository.save(tx);
-            logger.info("Transaction record created with ID [{}] and status: CREATED", tx.getTransactionReferenceId());
+            PaymentProcessingService.CreateOrReplayResult result =
+                    processingService.createOrReplay(paymentRequest, idempotencyKey, traceId);
+            tx = result.transaction();
 
-            // 4. Map to the provider-specific DTO and forward the request.
+            if (result.replayed()) {
+                Map<String, Object> replayMeta = Map.of(
+                        "providerReferenceId", tx.getProviderReferenceId() == null ? "" : tx.getProviderReferenceId(),
+                        "redirectUrl", tx.getRedirectUrl() == null ? "" : tx.getRedirectUrl()
+                );
+                return ResponseEntity.ok(new ProcessingResponseDTO(
+                        tx.getTransactionReferenceId(),
+                        tx.getStatus().name(),
+                        "Replayed existing payment for idempotent request.",
+                        replayMeta,
+                        true
+                ));
+            }
+
+            if (!circuitBreaker.allowRequest()) {
+                tx = processingService.transitionStatus(
+                        tx.getTransactionReferenceId(),
+                        PaymentStatus.FAILED,
+                        "Provider circuit breaker is OPEN",
+                        "processing-service",
+                        traceId,
+                        null,
+                        null
+                );
+                outboxPublisher.enqueue(tx.getTransactionReferenceId(), PaymentStatus.FAILED.name(), "Provider circuit breaker open");
+                return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                        .body(new ProcessingResponseDTO(tx.getTransactionReferenceId(), PaymentStatus.FAILED.name(),
+                                "Provider circuit breaker is OPEN.", circuitBreaker.snapshot()));
+            }
+
             ProviderRequestDTO providerRequest = new ProviderRequestDTO();
             providerRequest.setTransactionReferenceId(tx.getTransactionReferenceId());
-            providerRequest.setAmount(paymentRequest.getAmount());
-            providerRequest.setCurrency(paymentRequest.getCurrency());
-            providerRequest.setCustomerEmail(paymentRequest.getUser().getEmail());
+            providerRequest.setAmount(tx.getAmount());
+            providerRequest.setCurrency(tx.getCurrency());
+            providerRequest.setCustomerEmail(tx.getEmail());
 
-            logger.info("Forwarding request for transaction [{}] to Trustly Provider Service...", tx.getTransactionReferenceId());
-            String providerResponseString = providerWebClient.post()
+            WebClient.RequestBodySpec reqSpec = providerWebClient.post()
                     .uri("/api/provider/trustly/initiate")
+                    .contentType(MediaType.APPLICATION_JSON);
+            if (traceId != null && !traceId.isBlank()) {
+                reqSpec = reqSpec.header(TraceIdFilter.TRACE_ID_HEADER, traceId);
+            }
+
+            String providerResponseString = reqSpec
                     .bodyValue(providerRequest)
                     .retrieve()
                     .onStatus(statusCode -> statusCode.isError(), clientResponse ->
-                            clientResponse.bodyToMono(String.class)
-                                    .flatMap(errorBody -> {
-                                        logger.error("Downstream provider service returned an error. Status: {}, Body: {}", clientResponse.statusCode(), errorBody);
-                                        return Mono.error(new WebClientResponseException(
-                                                clientResponse.statusCode().value(), errorBody, null, errorBody.getBytes(), null
-                                        ));
-                                    })
+                            clientResponse.bodyToMono(String.class).flatMap(errorBody ->
+                                    Mono.error(new WebClientResponseException(
+                                            clientResponse.statusCode().value(),
+                                            errorBody,
+                                            null,
+                                            errorBody.getBytes(StandardCharsets.UTF_8),
+                                            StandardCharsets.UTF_8
+                                    ))
+                            )
                     )
                     .bodyToMono(String.class)
                     .block();
 
-            Object providerResponseObject = objectMapper.readValue(providerResponseString, Object.class);
+            JsonNode providerNode = objectMapper.readTree(providerResponseString);
+            circuitBreaker.recordSuccess();
+            String providerRef = providerNode.path("data").path("providerReferenceId").asText(null);
+            String redirectUrl = providerNode.path("data").path("redirectUrl").asText(null);
 
-            // 5. Update status on success.
-            tx.setStatus("PENDING");
-            transactionRepository.save(tx);
-            logger.info("Transaction [{}] status updated to PENDING after successful provider call.", tx.getTransactionReferenceId());
-
-            ProcessingResponseDTO response = new ProcessingResponseDTO(
-                    tx.getTransactionReferenceId(), tx.getStatus(), "Payment processing initiated.", providerResponseObject
+            tx = processingService.transitionStatus(
+                    tx.getTransactionReferenceId(),
+                    PaymentStatus.PENDING,
+                    "Provider session initiated",
+                    "processing-service",
+                    traceId,
+                    providerRef,
+                    redirectUrl
             );
-            return ResponseEntity.ok(response);
+            outboxPublisher.enqueue(tx.getTransactionReferenceId(), PaymentStatus.PENDING.name(), "Payment pending provider confirmation");
 
+            return ResponseEntity.ok(new ProcessingResponseDTO(
+                    tx.getTransactionReferenceId(),
+                    tx.getStatus().name(),
+                    "Payment processing initiated.",
+                    providerNode,
+                    false
+            ));
+
+        } catch (IdempotencyConflictException ex) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body(new ProcessingResponseDTO(null, null, ex.getMessage(), null));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                    .body(new ProcessingResponseDTO(null, null, ex.getMessage(), null));
         } catch (WebClientResponseException ex) {
-            logger.error("Call to Trustly Provider failed for transaction [{}].", (tx != null ? tx.getTransactionReferenceId() : "UNKNOWN"), ex);
+            circuitBreaker.recordFailure();
+            logger.error("Call to Trustly Provider failed for transaction [{}].",
+                    tx != null ? tx.getTransactionReferenceId() : "UNKNOWN", ex);
             if (tx != null) {
-                tx.setStatus("FAILED");
-                transactionRepository.save(tx);
+                tx = processingService.transitionStatus(
+                        tx.getTransactionReferenceId(),
+                        PaymentStatus.FAILED,
+                        "Provider returned HTTP " + ex.getStatusCode().value(),
+                        "processing-service",
+                        traceId,
+                        null,
+                        null
+                );
             }
-            // Create a structured error response.
-            ProcessingResponseDTO errorResponse = new ProcessingResponseDTO((tx != null ? tx.getTransactionReferenceId() : null), "FAILED", "Downstream service error.", ex.getResponseBodyAsString());
-            return ResponseEntity.status(ex.getStatusCode()).body(errorResponse);
-
+            return ResponseEntity.status(ex.getStatusCode())
+                    .body(new ProcessingResponseDTO(
+                            tx != null ? tx.getTransactionReferenceId() : null,
+                            PaymentStatus.FAILED.name(),
+                            "Downstream service error.",
+                            ex.getResponseBodyAsString()
+                    ));
         } catch (Exception e) {
-            logger.error("An unexpected internal error occurred during payment processing for transaction [{}].", (tx != null ? tx.getTransactionReferenceId() : "UNKNOWN"), e);
-            if (tx != null && tx.getId() != null) {
-                tx.setStatus("FAILED");
-                transactionRepository.save(tx);
+            if (tx != null && tx.getStatus() == PaymentStatus.CREATED) {
+                circuitBreaker.recordFailure();
             }
-            ProcessingResponseDTO errorResponse = new ProcessingResponseDTO((tx != null ? tx.getTransactionReferenceId() : null), "FAILED", "An internal error occurred.", e.getMessage());
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(errorResponse);
+            logger.error("Unexpected error during payment processing for transaction [{}].",
+                    tx != null ? tx.getTransactionReferenceId() : "UNKNOWN", e);
+            if (tx != null && tx.getStatus() == PaymentStatus.CREATED) {
+                tx = processingService.transitionStatus(
+                        tx.getTransactionReferenceId(),
+                        PaymentStatus.FAILED,
+                        "Internal error: " + e.getMessage(),
+                        "processing-service",
+                        traceId,
+                        null,
+                        null
+                );
+            }
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(new ProcessingResponseDTO(
+                            tx != null ? tx.getTransactionReferenceId() : null,
+                            PaymentStatus.FAILED.name(),
+                            "An internal error occurred.",
+                            e.getMessage()
+                    ));
         }
     }
 }

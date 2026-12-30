@@ -81,6 +81,13 @@ buildNumber.properties
 hs_err_pid
 
 #
-# Security: Ignore all private and public key files
+# Security: Ignore environment files and all private/public key files
 #
+.env
+.env.*
+!.env.example
 *.pem
+*.key
+*.jks
+*.p12
+target/

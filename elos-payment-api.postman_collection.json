@@ -7,14 +7,14 @@
 	},
 	"item": [
 		{
-			"name": "http://localhost:8081/api/validate/payment",
+			"name": "http://localhost:8091/api/validate/payment",
 			"event": [
 				{
 					"listen": "prerequest",
 					"script": {
 						"exec": [
 							"const requestBody = pm.request.body.raw;",
-							"const secret = \"my-super-secret-key-for-elos\"; ",
+							"const secret = pm.environment.get(\"hmacSecret\");",
 							"",
 							"const signature = CryptoJS.HmacSHA256(requestBody, secret).toString(CryptoJS.enc.Base64);",
 							"",
@@ -53,12 +53,12 @@
 					}
 				},
 				"url": {
-					"raw": "http://localhost:8081/api/validate/payment",
+					"raw": "http://localhost:8091/api/validate/payment",
 					"protocol": "http",
 					"host": [
 						"localhost"
 					],
-					"port": "8081",
+					"port": "8091",
 					"path": [
 						"api",
 						"validate",
@@ -77,7 +77,7 @@
 					"script": {
 						"exec": [
 							"const requestBody = pm.request.body.raw;\r",
-							"const secret = \"my-super-secret-key-for-elos\"; \r",
+							"const secret = pm.environment.get(\"hmacSecret\");\r",
 							"\r",
 							"const signature = CryptoJS.HmacSHA256(requestBody, secret).toString(CryptoJS.enc.Base64);\r",
 							"\r",
@@ -129,12 +129,12 @@
 					}
 				},
 				"url": {
-					"raw": "http://localhost:8081/api/validate/payment",
+					"raw": "http://localhost:8091/api/validate/payment",
 					"protocol": "http",
 					"host": [
 						"localhost"
 					],
-					"port": "8081",
+					"port": "8091",
 					"path": [
 						"api",
 						"validate",
@@ -150,12 +150,12 @@
 				"method": "POST",
 				"header": [],
 				"url": {
-					"raw": "http://localhost:8082/api/admin/update-status?transactionReferenceId=4b96b34d-0d8c-421c-b472-804ba256ee67&newStatus=APPROVED",
+					"raw": "http://localhost:8092/api/admin/update-status?transactionReferenceId=4b96b34d-0d8c-421c-b472-804ba256ee67&newStatus=APPROVED",
 					"protocol": "http",
 					"host": [
 						"localhost"
 					],
-					"port": "8082",
+					"port": "8092",
 					"path": [
 						"api",
 						"admin",

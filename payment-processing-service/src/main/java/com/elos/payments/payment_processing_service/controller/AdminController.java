@@ -1,48 +1,67 @@
 package com.elos.payments.payment_processing_service.controller;
 
-import com.elos.payments.payment_processing_service.dto.StatusNotificationDTO;
+import com.elos.payments.payment_processing_service.entity.PaymentStatus;
 import com.elos.payments.payment_processing_service.entity.Transaction;
-import com.elos.payments.payment_processing_service.repository.TransactionRepository;
-import com.elos.payments.payment_processing_service.service.NotificationService;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.elos.payments.payment_processing_service.filter.TraceIdFilter;
+import com.elos.payments.payment_processing_service.service.LedgerService;
+import com.elos.payments.payment_processing_service.service.PaymentOutboxPublisher;
+import com.elos.payments.payment_processing_service.service.PaymentProcessingService;
+import org.slf4j.MDC;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
-import java.util.Optional;
+
+import java.util.Locale;
 
 @RestController
-@RequestMapping("/api/admin") // A separate endpoint for administrative tasks
+@RequestMapping("/api/admin")
 public class AdminController {
 
-    @Autowired
-    private TransactionRepository transactionRepository;
+    private final PaymentProcessingService processingService;
+    private final LedgerService ledgerService;
+    private final PaymentOutboxPublisher outboxPublisher;
 
-    @Autowired
-    private NotificationService notificationService;
+    public AdminController(
+            PaymentProcessingService processingService,
+            LedgerService ledgerService,
+            PaymentOutboxPublisher outboxPublisher) {
+        this.processingService = processingService;
+        this.ledgerService = ledgerService;
+        this.outboxPublisher = outboxPublisher;
+    }
 
-    // This endpoint will simulate receiving a final "APPROVED" or "FAILED" status.
     @PostMapping("/update-status")
     public ResponseEntity<String> updateStatus(
             @RequestParam String transactionReferenceId,
-            @RequestParam String newStatus) {
-
-        Optional<Transaction> txOptional = transactionRepository.findByTransactionReferenceId(transactionReferenceId);
-
-        if (txOptional.isEmpty()) {
-            return ResponseEntity.status(404).body("Transaction not found for ID: " + transactionReferenceId);
+            @RequestParam String newStatus,
+            @RequestParam(defaultValue = "Manual admin status update") String reason) {
+        PaymentStatus target;
+        try {
+            target = PaymentStatus.valueOf(newStatus.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            return ResponseEntity.badRequest().body("Unknown payment status: " + newStatus);
         }
 
-        Transaction tx = txOptional.get();
-        tx.setStatus(newStatus.toUpperCase());
-        transactionRepository.save(tx);
-
-        // After updating our database, send the notification to ActiveMQ
-        StatusNotificationDTO notification = new StatusNotificationDTO(
-                tx.getTransactionReferenceId(),
-                tx.getStatus(),
-                "Payment status has been updated to " + tx.getStatus()
+        String traceId = MDC.get(TraceIdFilter.MDC_TRACE_ID_KEY);
+        Transaction tx = processingService.transitionStatus(
+                transactionReferenceId,
+                target,
+                reason,
+                "admin-api",
+                traceId,
+                null,
+                null
         );
-        notificationService.sendPaymentStatusUpdate(notification);
+        if (target == PaymentStatus.APPROVED) {
+            ledgerService.postApproval(tx.getTransactionReferenceId(), tx.getAmount(), tx.getCurrency());
+        }
+        outboxPublisher.enqueue(
+                tx.getTransactionReferenceId(),
+                tx.getStatus().name(),
+                "Payment status has been updated to " + tx.getStatus().name()
+        );
 
-        return ResponseEntity.ok("Transaction " + transactionReferenceId + " status updated to " + newStatus + " and notification sent.");
+        return ResponseEntity.ok(
+                "Transaction " + transactionReferenceId + " status updated to " + tx.getStatus().name() + " and queued via outbox."
+        );
     }
 }

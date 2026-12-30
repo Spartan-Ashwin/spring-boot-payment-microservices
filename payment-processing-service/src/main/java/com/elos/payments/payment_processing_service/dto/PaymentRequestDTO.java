@@ -2,10 +2,12 @@ package com.elos.payments.payment_processing_service.dto;
 
 import lombok.Data;
 
+import java.math.BigDecimal;
+
 @Data
 public class PaymentRequestDTO {
     private String merchantTransactionId;
     private UserDTO user;
-    private double amount;
+    private BigDecimal amount;
     private String currency;
 }

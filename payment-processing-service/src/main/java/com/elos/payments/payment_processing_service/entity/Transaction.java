@@ -1,23 +1,69 @@
 package com.elos.payments.payment_processing_service.entity;
 
-import jakarta.persistence.Entity;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
+import jakarta.persistence.*;
 import lombok.Data;
-import java.time.LocalDateTime;
 
-@Entity // Tells Spring Boot this class is a blueprint for a database table.
-@Data   // A Lombok helper that automatically creates getters, setters, toString(), etc.
+import java.math.BigDecimal;
+import java.time.Instant;
+
+@Entity
+@Table(
+        name = "transactions",
+        uniqueConstraints = {
+                @UniqueConstraint(name = "uq_tx_merchant_id", columnNames = "merchantTransactionId"),
+                @UniqueConstraint(name = "uq_tx_reference_id", columnNames = "transactionReferenceId"),
+                @UniqueConstraint(name = "uq_tx_idempotency_key", columnNames = "idempotencyKey")
+        }
+)
+@Data
 public class Transaction {
 
-    @Id // Marks this field as the primary key.
-    @GeneratedValue(strategy = GenerationType.IDENTITY) // Tells the database to automatically generate this value (e.g., 1, 2, 3...).
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    private String merchantTransactionId; // The ID from the e-commerce client
-    private String transactionReferenceId; // Our internal, unique ID (we will generate a UUID for this)
-    private String status; // e.g., CREATED, PENDING, APPROVED
+    @Column(nullable = false, length = 128)
+    private String merchantTransactionId;
 
-    private LocalDateTime createdDate = LocalDateTime.now();
+    @Column(nullable = false, length = 64)
+    private String transactionReferenceId;
+
+    @Column(nullable = false, length = 128)
+    private String idempotencyKey;
+
+    @Column(nullable = false, length = 64)
+    private String requestHash;
+
+    @Column(nullable = false, precision = 19, scale = 4)
+    private BigDecimal amount;
+
+    @Column(nullable = false, length = 8)
+    private String currency;
+
+    @Column(nullable = false, length = 255)
+    private String email;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 24)
+    private PaymentStatus status;
+
+    @Column(length = 128)
+    private String traceId;
+
+    @Column(length = 128)
+    private String providerReferenceId;
+
+    @Column(length = 512)
+    private String redirectUrl;
+
+    @Column(nullable = false)
+    private Instant createdDate = Instant.now();
+
+    @Column(nullable = false)
+    private Instant updatedAt = Instant.now();
+
+    private Instant expiresAt;
+
+    @Version
+    private Long version;
 }

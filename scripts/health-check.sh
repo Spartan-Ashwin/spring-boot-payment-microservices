@@ -34,10 +34,10 @@ check_http() {
 }
 
 echo "=== Payment Microservices (Ports) ==="
-check_tcp "payment-validation-service" "localhost" "8081"
-check_tcp "payment-processing-service" "localhost" "8082"
-check_tcp "trustly-provider-service"   "localhost" "8083"
-check_tcp "mock-trustly-service"       "localhost" "8084"
+check_tcp "payment-validation-service" "localhost" "8091"
+check_tcp "payment-processing-service" "localhost" "8092"
+check_tcp "trustly-provider-service"   "localhost" "8093"
+check_tcp "mock-trustly-service"       "localhost" "8094"
 
 echo ""
 echo "=== Backing Infrastructure ==="
